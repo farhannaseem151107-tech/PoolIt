@@ -56,6 +56,52 @@ def participation_label(row):
     return f"Joined · {payment}"
 
 
+def normalize_pool_search(saved_search, fallback_arrival_time=None):
+    """Upgrade a prior Streamlit session search to the current discovery shape."""
+    if not isinstance(saved_search, dict):
+        return None
+    search = dict(saved_search)
+    profile = search.get("profile")
+    if not isinstance(profile, dict):
+        profile = {}
+    else:
+        profile = dict(profile)
+
+    locality = search.get("locality") or search.get("area")
+    if locality not in LOCALITY_CENTERS:
+        try:
+            coordinates = (float(profile["latitude"]), float(profile["longitude"]))
+        except (KeyError, TypeError, ValueError):
+            coordinates = None
+        if coordinates:
+            nearest = min(LOCALITY_CENTERS.items(), key=lambda item:
+                          (item[1][0] - coordinates[0]) ** 2 + (item[1][1] - coordinates[1]) ** 2)
+            distance_squared = ((nearest[1][0] - coordinates[0]) ** 2
+                                + (nearest[1][1] - coordinates[1]) ** 2)
+            locality = nearest[0] if distance_squared <= 0.0025 else None
+    if locality not in LOCALITY_CENTERS:
+        return None
+
+    max_arrival_time = search.get("max_arrival_time") or profile.get("max_arrival_time") or fallback_arrival_time
+    if isinstance(max_arrival_time, str):
+        try:
+            max_arrival_time = datetime.fromisoformat(max_arrival_time)
+        except ValueError:
+            return None
+    required_profile = ("latitude", "longitude", "budget", "restaurant", "model")
+    if max_arrival_time is None or any(key not in profile for key in required_profile):
+        return None
+    profile["max_arrival_time"] = max_arrival_time
+    search.update({
+        "locality": locality,
+        "name": search.get("name") or profile.get("name") or "You",
+        "address": search.get("address") or "",
+        "max_arrival_time": max_arrival_time,
+        "profile": profile,
+    })
+    return search
+
+
 def _at_or_after(selected_time, reference=None):
     reference = reference or datetime.now()
     candidate = datetime.combine(reference.date(), selected_time)
@@ -397,8 +443,12 @@ with discover_tab:
             "max_arrival_time": max_arrival_time,
             "profile": {"latitude": latitude, "longitude": longitude, "budget": budget, "restaurant": restaurant, "model": model_choice, "max_arrival_time": max_arrival_time},
         }
-    search = st.session_state.get("poolit_search")
+    saved_search = st.session_state.get("poolit_search")
+    search = normalize_pool_search(saved_search, _at_or_after(latest_time)) if saved_search else None
+    if saved_search and search is None:
+        st.info("Your saved pool search needs refreshing. Submit the discovery form again to continue.")
     if search:
+        st.session_state["poolit_search"] = search
         current_pools = list_pools()
         recs = recommend(search["profile"], current_pools)
         st.subheader(f"Pools near {search['locality']}")
