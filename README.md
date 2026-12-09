@@ -19,7 +19,7 @@ The app creates `poolit.db` on first launch and seeds a few synthetic demo pools
 
 ```text
 app.py                    Streamlit interface and form handling
-poolit/db.py              SQLite schema, demo data and persistence
+poolit/db.py              SQLite schema, menu catalog, pool chat and persistence
 poolit/costs.py           Deterministic delivery allocation and savings
 poolit/recommendations.py Feasibility filters and ML ranking
 requirements.txt          Minimal runtime dependencies
@@ -27,11 +27,27 @@ requirements.txt          Minimal runtime dependencies
 
 ## Architecture and milestones
 
-1. SQLite stores pools, members and individual subtotals.
-2. Create/join flows add pool and order data.
+1. SQLite stores pools, members, a seeded restaurant/menu catalog, member menu lines, cost status and chat history.
+2. Create/join flows store menu item IDs and quantities; prices and subtotals are loaded from the menu catalog.
 3. `costs.py` allocates delivery in proportion to each subtotal, rounds to cents, and reconciles any remainder so the fee is conserved.
-4. `recommendations.py` uses deterministic feasibility gates, then scikit-learn `StandardScaler` and `NearestNeighbors` to rank compatible active pools.
-5. Streamlit presents discovery, creation, cost explanation and limitations.
+4. `recommendations.py` uses locality coordinates internally and filters pools against the member's maximum acceptable arrival time before ranking candidates.
+5. Streamlit presents restaurant cards, category menus, cart totals, orders, checkout status and private pool chat.
+
+## Restaurant menus and locations
+
+The restaurant catalog and example INR menu prices are synthetic demo content seeded into SQLite. Menus expose Recommended, Starters, Main Course, Biryani, Pizza, Burgers, Beverages and Desserts. Food totals are calculated from catalog prices and quantities; the UI does not accept typed item names or menu prices.
+
+Members select a locality and may add a street or landmark. Coordinates stay internal and are approximate locality centers; there is no geocoder or live map. Every pool shows a **joining deadline** and a separate **expected food arrival**. A pool is recommended and joinable only when its expected arrival is no later than the member's latest acceptable arrival.
+
+Demo checkout only updates a payment status; it never charges money or requests credentials.
+
+## Private pool chat
+
+Every pool has its own persistent `chat_messages` room. Members receive a random access key when they create or join a pool. The app stores only a SHA-256 hash of that key; every chat read, send, order update, payment demo action, status change and leave action checks the pool ID, member ID and key. Chat history is retained in SQLite, and the UI polls every five seconds.
+
+Join, initial food selection, selection updates/removals, demo payment completion, pool deadline, participant departure, combined-order confirmation and status changes create clearly marked system messages. Chat accepts plain text up to 1,200 characters; payment credentials should never be sent. The payment button only marks a demo state and does not collect payment information.
+
+This prototype has no account service. The access key acts as a bearer credential: anyone who obtains it can act as that member. Save it when it is shown, do not post it in chat, and understand that it cannot be recovered. Seeded sample members predate access keys; join a demo pool to receive a member key and open its room.
 
 For a three-person team: one person can own the UI, one the database/order flows, and one cost allocation plus recommendations. Agree on the SQLite row fields and function signatures in `poolit/` before parallel editing.
 
@@ -50,6 +66,7 @@ Seed pools, coordinates and example orders are synthetic demonstration data, not
 ## Current limitations
 
 - SQLite and one local app process are suitable for a demo, not concurrent production traffic.
-- Location is manually entered; there is no geocoding or live map.
+- Location matching uses approximate locality centers; entered address details are saved as context and are not geocoded.
+- Restaurant menus and prices are synthetic examples, not live restaurant feeds.
 - Delivery fee and savings are estimates, not quotes or guarantees.
 - Multi-restaurant delivery needs a real fulfilment partner and operational validation.
