@@ -5,11 +5,20 @@ import streamlit as st
 from poolit.costs import allocate_delivery
 from poolit.db import (
     add_order,
+    authenticate_chat_member,
+    change_pool_status,
     create_pool,
+    get_chat_snapshot,
     get_pool,
     init_db,
+    leave_pool,
     list_member_orders,
+    list_chat_pools,
     list_pools,
+    mark_payment_complete,
+    remove_order,
+    send_chat_message,
+    update_order_selection,
 )
 from poolit.recommendations import recommend
 
@@ -53,10 +62,108 @@ input, textarea, [data-baseweb="select"] > div { border-radius:10px!important; }
 
 if st.session_state.get("poolit_notice"):
     st.success(st.session_state.pop("poolit_notice"))
+if st.session_state.get("poolit_key_notice"):
+    st.warning("Save this private chat access key now. It is shown once, cannot be recovered, and must not be posted in chat.")
+    st.code(st.session_state.pop("poolit_key_notice"), language=None)
+
+
+@st.fragment(run_every="5s")
+def render_pool_chat(pool_id: int, member_id: int, access_key: str):
+    """Poll an authenticated pool room and provide its member-only actions."""
+    try:
+        pool, members, messages = get_chat_snapshot(pool_id, member_id, access_key)
+    except PermissionError as error:
+        st.error(str(error))
+        return
+    if not pool:
+        st.error("This pool no longer exists.")
+        return
+
+    deadline = datetime.fromisoformat(pool["deadline"])
+    left, side = st.columns([1.8, 1], gap="large")
+    with left:
+        st.subheader(f"💬 {pool['name']}")
+        st.caption(f"{pool['model']} · {pool['restaurant']} · {pool['area']} · closes {deadline.strftime('%b %d, %I:%M %p')}")
+        with st.container(border=True):
+            st.markdown("**Pool conversation** · refreshes every 5 seconds")
+            for message in messages:
+                timestamp = datetime.fromisoformat(message["created_at"]).strftime("%b %d · %I:%M %p")
+                if message["kind"] == "system":
+                    with st.chat_message("assistant", avatar="🔔"):
+                        st.caption(f"PoolIt system · {timestamp}")
+                        st.text(message["content"])
+                else:
+                    role = "user" if message["member_id"] == member_id else "assistant"
+                    with st.chat_message(role):
+                        st.caption(f"{message['sender_name']} · {timestamp}")
+                        st.text(message["content"])
+            with st.form(f"chat_send_{pool_id}", clear_on_submit=True):
+                text = st.text_area("Message", max_chars=1200, height=78, placeholder="Talk about menu choices, timing, or delivery instructions. Don't share payment credentials.")
+                send = st.form_submit_button("Send message", type="primary", use_container_width=True)
+            if send:
+                try:
+                    send_chat_message(pool_id, member_id, access_key, text)
+                    st.rerun()
+                except (PermissionError, ValueError) as error:
+                    st.error(str(error))
+    with side:
+        st.markdown("#### Pool details")
+        st.metric("Combined food total", f"₹{sum(float(m['subtotal']) for m in members):.2f}")
+        st.metric("Delivery estimate", f"₹{pool['delivery_fee']:.2f}")
+        st.metric("Order status", pool["status"].title())
+        st.markdown("**Members and orders**")
+        for person in members:
+            order_text = person["items"] or "No food selection yet"
+            paid_text = " · paid (demo)" if person["paid"] else ""
+            st.caption(f"👤 {person['name']} · {order_text} · ₹{person['subtotal']:.2f}{paid_text}")
+        st.caption("Delivery instructions and restaurant choices are fine to discuss here. Never post card numbers, passwords, or payment credentials.")
+        if pool["status"] != "closed":
+            if st.button("Mark my payment complete · demo", key=f"paid_{pool_id}", use_container_width=True):
+                try:
+                    mark_payment_complete(pool_id, member_id, access_key)
+                    st.rerun()
+                except PermissionError as error:
+                    st.error(str(error))
+            status_options = ["confirmed", "preparing", "ready", "delivered"]
+            new_status = st.selectbox("Update order status", status_options, key=f"status_select_{pool_id}")
+            if st.button("Post status update", key=f"status_post_{pool_id}", use_container_width=True):
+                try:
+                    change_pool_status(pool_id, member_id, access_key, new_status)
+                    st.rerun()
+                except (PermissionError, ValueError) as error:
+                    st.error(str(error))
+            mine = next((person for person in members if person["id"] == member_id), None)
+            if mine:
+                with st.form(f"order_update_{pool_id}"):
+                    st.markdown("**Your food selection**")
+                    updated_items = st.text_input("Items", value=mine["items"], key=f"items_{pool_id}")
+                    updated_subtotal = st.number_input("Subtotal (₹)", min_value=0.0, value=float(mine["subtotal"]), step=10.0, key=f"subtotal_{pool_id}")
+                    update_order = st.form_submit_button("Add or update my selection")
+                if update_order:
+                    try:
+                        update_order_selection(pool_id, member_id, access_key, updated_items, updated_subtotal)
+                        st.rerun()
+                    except (PermissionError, ValueError) as error:
+                        st.error(str(error))
+            if any(person["id"] == member_id and (person["items"] or person["subtotal"]) for person in members):
+                if st.button("Remove my food selection", key=f"remove_order_{pool_id}", use_container_width=True):
+                    try:
+                        remove_order(pool_id, member_id, access_key)
+                        st.rerun()
+                    except PermissionError as error:
+                        st.error(str(error))
+            if st.button("Leave this pool", key=f"leave_{pool_id}", use_container_width=True):
+                try:
+                    leave_pool(pool_id, member_id, access_key)
+                    st.session_state.pop("poolit_active_chat", None)
+                    st.session_state["poolit_notice"] = f"You left {pool['name']}. The pool chat recorded your departure."
+                    st.rerun()
+                except PermissionError as error:
+                    st.error(str(error))
 
 pools = list_pools()
-discover_tab, create_tab, orders_tab, how_tab = st.tabs(
-    ["Discover", "Create Pool", "My Orders", "How It Works"]
+discover_tab, create_tab, orders_tab, chat_tab, how_tab = st.tabs(
+    ["Discover", "Create Pool", "My Orders", "Pool Chat", "How It Works"]
 )
 
 with discover_tab:
@@ -114,7 +221,9 @@ with discover_tab:
                         if not search["name"].strip() or not order_items.strip() or subtotal <= 0:
                             st.error("Add your name above, plus your food selection and subtotal.")
                         else:
-                            add_order(p["id"], search["name"], order_items, subtotal)
+                            member_id, access_key = add_order(p["id"], search["name"], order_items, subtotal)
+                            st.session_state["poolit_active_chat"] = {"pool_id": p["id"], "member_id": member_id, "name": search["name"], "access_key": access_key}
+                            st.session_state["poolit_key_notice"] = access_key
                             st.session_state["poolit_notice"] = f"You're in {p['name']}! Your order was added."
                             st.rerun()
     else:
@@ -172,7 +281,9 @@ with create_tab:
             deadline_dt = datetime.combine(datetime.now().date(), deadline)
             if deadline_dt <= datetime.now():
                 deadline_dt += timedelta(days=1)
-            pool_id = create_pool(pool_name, creator, restaurant_new, model, lat_new, lon_new, area, deadline_dt, fee, minimum, creator_items, creator_subtotal)
+            pool_id, member_id, access_key = create_pool(pool_name, creator, restaurant_new, model, lat_new, lon_new, area, deadline_dt, fee, minimum, creator_items, creator_subtotal)
+            st.session_state["poolit_active_chat"] = {"pool_id": pool_id, "member_id": member_id, "name": creator, "access_key": access_key}
+            st.session_state["poolit_key_notice"] = access_key
             st.session_state["poolit_notice"] = f"Pool created (#{pool_id}). It is now available in Discover."
             st.rerun()
 
@@ -192,7 +303,7 @@ with orders_tab:
                 split = allocate_delivery(members, order["delivery_fee"])
                 my_share = next((row for member, row in zip(members, split) if member["id"] == order["member_id"]), None)
                 deadline_dt = datetime.fromisoformat(order["deadline"])
-                status = "Open" if deadline_dt > datetime.now() else "Closed"
+                status = order["status"].replace("_", " ").title() if deadline_dt > datetime.now() else "Closed"
                 with st.container(border=True):
                     top1, top2, top3 = st.columns([2, 1, 1])
                     top1.markdown(f"### {order['pool_name']}")
@@ -205,6 +316,38 @@ with orders_tab:
                         m2.metric("Your delivery", f"₹{my_share['delivery_share']:.2f}")
                         m3.metric("Est. savings", f"₹{my_share['saving']:.2f}")
                         st.caption(f"Estimated total: ₹{my_share['total']:.2f} · Savings compare your delivery share with paying the entire delivery fee alone.")
+
+with chat_tab:
+    st.markdown('<div class="eyebrow">Private conversation for pool members</div>', unsafe_allow_html=True)
+    st.title("Pool Chat")
+    st.markdown('<div class="section-note">Each room is scoped to one pool. A member access key is required to read or send messages.</div>', unsafe_allow_html=True)
+    chat_pools = list_chat_pools()
+    if not chat_pools:
+        st.info("Create or join a pool before opening its chat.")
+    else:
+        active = st.session_state.get("poolit_active_chat")
+        default_index = next((i for i, p in enumerate(chat_pools) if active and p["id"] == active["pool_id"]), 0)
+        selected_id = st.selectbox("Choose a pool room", [p["id"] for p in chat_pools], index=default_index,
+                                   format_func=lambda pid: next((f"{p['name']} · {p['status']}" for p in chat_pools if p["id"] == pid), str(pid)))
+        if active and active["pool_id"] == selected_id:
+            st.caption(f"Signed in to this room as {active['name']}.")
+            render_pool_chat(selected_id, active["member_id"], active["access_key"])
+            if st.button("Switch member or enter another pool key", key="switch_chat"):
+                st.session_state.pop("poolit_active_chat", None)
+                st.rerun()
+        else:
+            st.info("Enter the name and private access key issued when you joined or created this pool. The name alone does not grant access.")
+            with st.form("chat_login"):
+                chat_name = st.text_input("Member name")
+                chat_key = st.text_input("Private pool access key", type="password")
+                login = st.form_submit_button("Open private chat", type="primary")
+            if login:
+                member_id = authenticate_chat_member(selected_id, chat_name, chat_key)
+                if member_id is None:
+                    st.error("That name and access key do not match a member in this pool.")
+                else:
+                    st.session_state["poolit_active_chat"] = {"pool_id": selected_id, "member_id": member_id, "name": chat_name.strip(), "access_key": chat_key}
+                    st.rerun()
 
 with how_tab:
     st.markdown('<div class="eyebrow">A clearer way to share delivery</div>', unsafe_allow_html=True)
@@ -225,4 +368,4 @@ with how_tab:
         st.subheader("How recommendations are ranked")
         st.write("Deterministic rules first remove pools over 3 km away, closing in under 5 minutes, or with a different restaurant for same-restaurant orders. Scikit-learn standardizes distance, time, budget gap, restaurant match and pooling style, then a nearest-neighbor model ranks remaining pools. Its match score is a relative ranking signal, not a probability or measured accuracy.")
         st.subheader("Data and prototype limits")
-        st.write("Seed pools and coordinates are synthetic examples. There are no restaurant, payment, map or courier APIs. SQLite stores local demo data, and name lookup in My Orders is not account authentication.")
+        st.write("Seed pools and coordinates are synthetic examples. There are no restaurant, payment, map or courier APIs. SQLite stores local demo data. Chat access uses a high-entropy per-member key stored as a SHA-256 hash; it is a prototype capability key, not a full account/login system. Payment-complete buttons only emit demo events and never collect payment data.")

@@ -19,7 +19,7 @@ The app creates `poolit.db` on first launch and seeds a few synthetic demo pools
 
 ```text
 app.py                    Streamlit interface and form handling
-poolit/db.py              SQLite schema, demo data and persistence
+poolit/db.py              SQLite schema, demo data, pool chat and persistence
 poolit/costs.py           Deterministic delivery allocation and savings
 poolit/recommendations.py Feasibility filters and ML ranking
 requirements.txt          Minimal runtime dependencies
@@ -31,7 +31,15 @@ requirements.txt          Minimal runtime dependencies
 2. Create/join flows add pool and order data.
 3. `costs.py` allocates delivery in proportion to each subtotal, rounds to cents, and reconciles any remainder so the fee is conserved.
 4. `recommendations.py` uses deterministic feasibility gates, then scikit-learn `StandardScaler` and `NearestNeighbors` to rank compatible active pools.
-5. Streamlit presents discovery, creation, cost explanation and limitations.
+5. Streamlit presents discovery, creation, cost explanation, private chat and limitations.
+
+## Private pool chat
+
+Every pool has its own persistent `chat_messages` room. Members receive a random access key when they create or join a pool. The app stores only a SHA-256 hash of that key; every chat read, send, order update, payment demo action, status change and leave action checks the pool ID, member ID and key. Chat history is retained in SQLite, and the UI polls every five seconds.
+
+Join, initial food selection, selection updates/removals, demo payment completion, pool deadline, participant departure, combined-order confirmation and status changes create clearly marked system messages. Chat accepts plain text up to 1,200 characters; payment credentials should never be sent. The payment button only marks a demo state and does not collect payment information.
+
+This prototype has no account service. The access key acts as a bearer credential: anyone who obtains it can act as that member. Save it when it is shown, do not post it in chat, and understand that it cannot be recovered. Seeded sample members predate access keys; join a demo pool to receive a member key and open its room.
 
 For a three-person team: one person can own the UI, one the database/order flows, and one cost allocation plus recommendations. Agree on the SQLite row fields and function signatures in `poolit/` before parallel editing.
 
