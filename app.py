@@ -705,6 +705,38 @@ with chat_tab:
                     st.session_state.setdefault("poolit_memberships", {})[selected_id] = st.session_state["poolit_active_chat"]
                     st.rerun()
 
+with chat_tab:
+    st.markdown('<div class="eyebrow">Private conversation for pool members</div>', unsafe_allow_html=True)
+    st.title("Pool Chat")
+    st.markdown('<div class="section-note">Each room is scoped to one pool. A member access key is required to read or send messages.</div>', unsafe_allow_html=True)
+    chat_pools = list_chat_pools()
+    if not chat_pools:
+        st.info("Create or join a pool before opening its chat.")
+    else:
+        active = st.session_state.get("poolit_active_chat")
+        default_index = next((i for i, p in enumerate(chat_pools) if active and p["id"] == active["pool_id"]), 0)
+        selected_id = st.selectbox("Choose a pool room", [p["id"] for p in chat_pools], index=default_index,
+                                   format_func=lambda pid: next((f"{p['name']} · {p['status']}" for p in chat_pools if p["id"] == pid), str(pid)))
+        if active and active["pool_id"] == selected_id:
+            st.caption(f"Signed in to this room as {active['name']}.")
+            render_pool_chat(selected_id, active["member_id"], active["access_key"])
+            if st.button("Switch member or enter another pool key", key="switch_chat"):
+                st.session_state.pop("poolit_active_chat", None)
+                st.rerun()
+        else:
+            st.info("Enter the name and private access key issued when you joined or created this pool. The name alone does not grant access.")
+            with st.form("chat_login"):
+                chat_name = st.text_input("Member name")
+                chat_key = st.text_input("Private pool access key", type="password")
+                login = st.form_submit_button("Open private chat", type="primary")
+            if login:
+                member_id = authenticate_chat_member(selected_id, chat_name, chat_key)
+                if member_id is None:
+                    st.error("That name and access key do not match a member in this pool.")
+                else:
+                    st.session_state["poolit_active_chat"] = {"pool_id": selected_id, "member_id": member_id, "name": chat_name.strip(), "access_key": chat_key}
+                    st.rerun()
+
 with how_tab:
     st.markdown('<div class="eyebrow">A clearer way to share delivery</div>', unsafe_allow_html=True)
     st.title("How PoolIt works")
