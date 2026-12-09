@@ -43,6 +43,12 @@ LOCALITY_CENTERS = {
     "North Park": (13.0150, 77.5920),
 }
 
+SHOWCASE_POOLS = [
+    {"name": "Lunch Around the Corner", "restaurant": "Green Bowl", "model": "Same restaurant", "members": 3, "total": 985, "delivery_share": 16, "eta": 32, "food": "Paneer bowls, dum dum biryani", "art": "🥗"},
+    {"name": "Friday Pizza Table", "restaurant": "Pizza Corner", "model": "Same restaurant", "members": 2, "total": 740, "delivery_share": 24, "eta": 38, "food": "Farmhouse pizza, garlic knots", "art": "🍕"},
+    {"name": "Campus Dinner Group", "restaurant": "Spice Route", "model": "Multi-restaurant", "members": 4, "total": 1460, "delivery_share": 15, "eta": 45, "food": "Biryani, curries and drinks", "art": "🍛"},
+]
+
 
 def participation_label(row):
     participation = row["participation_status"]
@@ -454,6 +460,19 @@ with discover_tab:
         st.subheader(f"Pools near {search['locality']}")
         if not recs:
             st.info("No pools arrive by your latest acceptable time and match the other preferences. Try a later time or create a pool.")
+            st.markdown("### Sample pools for the team demo")
+            st.caption("Display-only examples to show how shared orders look. These sample pools are not live and cannot be joined.")
+            preview_columns = st.columns(len(SHOWCASE_POOLS))
+            for preview_col, preview in zip(preview_columns, SHOWCASE_POOLS):
+                with preview_col.container(border=True):
+                    render_art(preview["art"], "#fff0e3", preview["restaurant"])
+                    st.markdown(f"#### {preview['name']}")
+                    st.caption(f"{preview['restaurant']} · {search['locality']} · {preview['model']}")
+                    count_col, value_col = st.columns(2)
+                    count_col.metric("Members", preview["members"])
+                    value_col.metric("Food total", f"₹{preview['total']:.0f}")
+                    st.write(f"{preview['food']} · around {preview['eta']} min")
+                    st.caption(f"Example delivery share · ₹{preview['delivery_share']} · Demo preview")
         for rec in recs:
             p = rec["pool"]
             with st.container(border=True):
