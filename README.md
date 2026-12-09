@@ -1,0 +1,55 @@
+# PoolIt
+
+**Order Together. Save Together.** PoolIt is a beginner-friendly prototype for coordinating nearby food orders and sharing delivery costs.
+
+## Run locally
+
+Python 3.10 or newer is recommended.
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+streamlit run app.py
+```
+
+The app creates `poolit.db` on first launch and seeds a few synthetic demo pools. Delete that file to reset demo data.
+
+## Project structure
+
+```text
+app.py                    Streamlit interface and form handling
+poolit/db.py              SQLite schema, demo data and persistence
+poolit/costs.py           Deterministic delivery allocation and savings
+poolit/recommendations.py Feasibility filters and ML ranking
+requirements.txt          Minimal runtime dependencies
+```
+
+## Architecture and milestones
+
+1. SQLite stores pools, members and individual subtotals.
+2. Create/join flows add pool and order data.
+3. `costs.py` allocates delivery in proportion to each subtotal, rounds to cents, and reconciles any remainder so the fee is conserved.
+4. `recommendations.py` uses deterministic feasibility gates, then scikit-learn `StandardScaler` and `NearestNeighbors` to rank compatible active pools.
+5. Streamlit presents discovery, creation, cost explanation and limitations.
+
+For a three-person team: one person can own the UI, one the database/order flows, and one cost allocation plus recommendations. Agree on the SQLite row fields and function signatures in `poolit/` before parallel editing.
+
+## Pooling behavior
+
+- **Same restaurant:** a candidate must match the requested restaurant.
+- **Multi-restaurant:** different restaurants may match if the active pool is within the prototype's 3 km threshold and has at least 5 minutes remaining. A shared area/deadline is only a simulated fulfilment arrangement.
+- Delivery shares use subtotal proportions. Individual estimated savings are the delivery fee minus the member's allocated share, floored at zero. The comparison baseline is paying the full delivery fee alone.
+
+## AI and data disclosure
+
+This project does not send user input to an LLM. The recommendation component is an independently implemented, local feature-ranking model using scikit-learn. Feasibility rules are explicit and deterministic; standardized feature distances determine ranking among the feasible pools. The displayed match score is a relative ranking signal, **not** a probability, measured accuracy, or evidence of real-world performance.
+
+Seed pools, coordinates and example orders are synthetic demonstration data, not real customer behavior. No training-performance claim is made. There are no external restaurant, payment, mapping or courier integrations.
+
+## Current limitations
+
+- SQLite and one local app process are suitable for a demo, not concurrent production traffic.
+- Location is manually entered; there is no geocoding or live map.
+- Delivery fee and savings are estimates, not quotes or guarantees.
+- Multi-restaurant delivery needs a real fulfilment partner and operational validation.
