@@ -80,3 +80,14 @@ def create_pool(name, creator, restaurant, model, latitude, longitude, area, dea
 def add_order(pool_id: int, name: str, items: str, subtotal: float):
     with connect() as db:
         db.execute("INSERT INTO members(pool_id,name,subtotal,items) VALUES(?,?,?,?)", (pool_id, name.strip(), subtotal, items.strip()))
+
+
+def list_member_orders(name: str):
+    """Return orders for the entered display name; this prototype has no accounts."""
+    with connect() as db:
+        return db.execute("""SELECT m.id AS member_id, m.name, m.items, m.subtotal,
+                                   p.id AS pool_id, p.name AS pool_name, p.restaurant,
+                                   p.model, p.area, p.deadline, p.delivery_fee,
+                                   p.latitude, p.longitude
+                            FROM members m JOIN pools p ON p.id=m.pool_id
+                            WHERE lower(m.name)=lower(?) ORDER BY p.deadline DESC""", (name.strip(),)).fetchall()
