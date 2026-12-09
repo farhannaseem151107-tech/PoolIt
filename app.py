@@ -6,8 +6,11 @@ import streamlit as st
 from poolit.costs import allocate_delivery
 from poolit.db import (
     MENU_CATEGORIES,
+    PAYMENT_WINDOW_MINUTES,
     authenticate_chat_member,
     change_pool_status,
+    continue_waiting,
+    convert_to_solo_order,
     create_pool,
     get_cart_details,
     get_chat_snapshot,
@@ -15,6 +18,8 @@ from poolit.db import (
     get_member_menu_lines,
     get_menu_items,
     get_pool,
+    get_solo_order_offer,
+    get_solo_order_items,
     get_restaurant,
     get_restaurants,
     init_db,
@@ -24,6 +29,7 @@ from poolit.db import (
     list_chat_pools,
     list_pools,
     mark_payment_complete,
+    process_expired_participants,
     remove_order,
     save_member_cart,
     send_chat_message,
@@ -36,6 +42,18 @@ LOCALITY_CENTERS = {
     "South Campus": (12.9355, 77.6245),
     "North Park": (13.0150, 77.5920),
 }
+
+
+def participation_label(row):
+    participation = row["participation_status"]
+    payment = row["payment_status"]
+    if participation == "Solo Order" and payment == "Refund Pending":
+        return "Solo Order · group refund pending"
+    if participation == "Cancelled" and payment == "Refund Pending":
+        return "Refund Pending"
+    if participation != "Joined":
+        return participation
+    return f"Joined · {payment}"
 
 
 def _at_or_after(selected_time, reference=None):
@@ -158,6 +176,60 @@ if st.session_state.get("poolit_key_notice"):
     st.code(st.session_state.pop("poolit_key_notice"), language=None)
 
 
+@st.fragment(run_every="15s")
+def render_participant_commitment_prompts():
+    """Poll persisted deadlines and show wait choices only to the local member session."""
+    process_expired_participants()
+    memberships = list(st.session_state.get("poolit_memberships", {}).values())
+    for member in memberships:
+        try:
+            offer = get_solo_order_offer(member["pool_id"], member["member_id"], member["access_key"])
+        except PermissionError:
+            st.session_state.get("poolit_memberships", {}).pop(member["pool_id"], None)
+            if (st.session_state.get("poolit_active_chat") or {}).get("member_id") == member["member_id"]:
+                st.session_state.pop("poolit_active_chat", None)
+            continue
+        if not offer["due"]:
+            continue
+        with st.container(border=True):
+            st.subheader("Still waiting for your group order?")
+            if offer["eligible"]:
+                st.write("You have waited 10 minutes since joining without a confirmed group arrangement. Your restaurant and selected food are available for a solo order.")
+                st.caption(f"Current solo estimate · food ₹{offer['food_subtotal']:.2f} + delivery ₹{offer['delivery_fee']:.2f} = ₹{offer['food_subtotal'] + offer['delivery_fee']:.2f}")
+            else:
+                st.info(offer["reason"])
+            wait_col, solo_col, cancel_col = st.columns(3)
+            if wait_col.button("Continue Waiting · 5 min", key=f"commit_wait_{member['pool_id']}_{member['member_id']}", use_container_width=True):
+                try:
+                    continue_waiting(member["pool_id"], member["member_id"], member["access_key"])
+                    st.rerun()
+                except (PermissionError, ValueError) as error:
+                    st.error(str(error))
+            if offer["eligible"] and solo_col.button("Switch to Solo Order", key=f"commit_solo_{member['pool_id']}_{member['member_id']}", type="primary", use_container_width=True):
+                try:
+                    solo_id = convert_to_solo_order(member["pool_id"], member["member_id"], member["access_key"])
+                    st.session_state["poolit_notice"] = f"Solo order #{solo_id} created. Your group reservation was released; see its cost breakdown in My Orders."
+                    st.session_state.get("poolit_memberships", {}).pop(member["pool_id"], None)
+                    if (st.session_state.get("poolit_active_chat") or {}).get("member_id") == member["member_id"]:
+                        st.session_state.pop("poolit_active_chat", None)
+                    st.rerun()
+                except (PermissionError, ValueError) as error:
+                    st.error(str(error))
+            if cancel_col.button("Cancel Participation", key=f"commit_cancel_{member['pool_id']}_{member['member_id']}", use_container_width=True):
+                try:
+                    leave_pool(member["pool_id"], member["member_id"], member["access_key"])
+                    st.session_state.get("poolit_memberships", {}).pop(member["pool_id"], None)
+                    if (st.session_state.get("poolit_active_chat") or {}).get("member_id") == member["member_id"]:
+                        st.session_state.pop("poolit_active_chat", None)
+                    st.session_state["poolit_notice"] = "Participation cancelled. No monetary penalty was applied; any demo payment is marked Refund Pending."
+                    st.rerun()
+                except PermissionError as error:
+                    st.error(str(error))
+
+
+render_participant_commitment_prompts()
+
+
 @st.fragment(run_every="5s")
 def render_pool_chat(pool_id: int, member_id: int, access_key: str, instance_key: str):
     """Poll an authenticated pool room and provide its member-only actions."""
@@ -203,19 +275,28 @@ def render_pool_chat(pool_id: int, member_id: int, access_key: str, instance_key
         st.metric("Combined food total", f"₹{sum(float(m['subtotal']) for m in members):.2f}")
         st.metric("Delivery estimate", f"₹{pool['delivery_fee']:.2f}")
         st.metric("Order status", pool["status"].title())
+        active_members = [m for m in members if m["participation_status"] == "Joined"]
+        paid_count = sum(m["payment_status"] == "Paid" for m in active_members)
+        pending_count = sum(m["payment_status"] == "Payment Pending" for m in active_members)
+        st.caption(f"Participants · {paid_count} paid · {pending_count} payment pending")
         st.markdown("**Members and orders**")
         for person in members:
             order_text = person["items"] or "No food selection yet"
-            paid_text = " · paid (demo)" if person["paid"] else ""
-            st.caption(f"👤 {person['name']} · {order_text} · ₹{person['subtotal']:.2f}{paid_text}")
+            st.caption(f"👤 {person['name']} · {participation_label(person)} · {order_text} · ₹{person['subtotal']:.2f}")
         st.caption("Delivery instructions and restaurant choices are fine to discuss here. Never post card numbers, passwords, or payment credentials.")
-        if pool["status"] != "closed":
+        my_status = next((m for m in members if m["id"] == member_id), None)
+        if my_status and my_status["payment_status"] == "Payment Pending":
+            due_at = datetime.fromisoformat(my_status["payment_due_at"])
+            st.caption(f"Payment confirmation deadline · {due_at.strftime('%I:%M:%S %p')} (within {PAYMENT_WINDOW_MINUTES} minutes of joining). Demo only; no money is charged.")
             if st.button("Mark my payment complete · demo", key=f"{instance_key}_paid_{pool_id}", use_container_width=True):
                 try:
                     mark_payment_complete(pool_id, member_id, access_key)
                     st.rerun()
-                except PermissionError as error:
+                except (PermissionError, ValueError) as error:
                     st.error(str(error))
+        elif my_status and my_status["payment_status"] == "Paid":
+            st.success("Paid · demo simulation. No money was charged.")
+        if pool["status"] != "closed" and my_status:
             status_options = ["confirmed", "preparing", "ready", "delivered"]
             new_status = st.selectbox("Update order status", status_options, key=f"{instance_key}_status_select_{pool_id}")
             if st.button("Post status update", key=f"{instance_key}_status_post_{pool_id}", use_container_width=True):
@@ -261,16 +342,26 @@ def render_pool_chat(pool_id: int, member_id: int, access_key: str, instance_key
                     try:
                         remove_order(pool_id, member_id, access_key)
                         st.rerun()
-                    except PermissionError as error:
+                    except (PermissionError, ValueError) as error:
                         st.error(str(error))
-            if st.button("Leave this pool", key=f"{instance_key}_leave_{pool_id}", use_container_width=True):
+            if st.button("Cancel / leave this pool", key=f"{instance_key}_leave_{pool_id}", use_container_width=True):
                 try:
                     leave_pool(pool_id, member_id, access_key)
                     st.session_state.pop("poolit_active_chat", None)
-                    st.session_state["poolit_notice"] = f"You left {pool['name']}. The pool chat recorded your departure."
+                    st.session_state.get("poolit_memberships", {}).pop(pool_id, None)
+                    st.session_state["poolit_notice"] = f"You cancelled your participation in {pool['name']}. Any demo payment is marked Refund Pending; no real refund or payment was processed."
                     st.rerun()
                 except PermissionError as error:
                     st.error(str(error))
+        elif my_status and st.button("Cancel / leave this pool", key=f"{instance_key}_leave_closed_{pool_id}", use_container_width=True):
+            try:
+                leave_pool(pool_id, member_id, access_key)
+                st.session_state.pop("poolit_active_chat", None)
+                st.session_state.get("poolit_memberships", {}).pop(pool_id, None)
+                st.session_state["poolit_notice"] = f"You cancelled your participation in {pool['name']}. Any demo payment is marked Refund Pending; no real refund or payment was processed."
+                st.rerun()
+            except PermissionError as error:
+                st.error(str(error))
 
 pools = list_pools()
 discover_tab, create_tab, orders_tab, chat_tab, how_tab = st.tabs(
@@ -330,8 +421,8 @@ with discover_tab:
                     _, members = get_pool(p["id"])
                     split = allocate_delivery(members, p["delivery_fee"])
                     st.markdown("**Who's in**")
-                    for row in split:
-                        st.write(f"{row['name']} · {row['items'] or 'Still choosing'} · food ₹{row['subtotal']:.2f} · delivery ₹{row['delivery_share']:.2f} · total ₹{row['total']:.2f}")
+                    for member, row in zip(members, split):
+                        st.write(f"{row['name']} · {participation_label(member)} · {row['items'] or 'Still choosing'} · food ₹{row['subtotal']:.2f} · delivery ₹{row['delivery_share']:.2f} · total ₹{row['total']:.2f}")
                     st.caption("Delivery is split by each person's food subtotal. Savings estimate compares your share with paying the full delivery fee alone.")
                     if p["model"] == "Same restaurant":
                         join_restaurant = next((r for r in get_restaurants() if r["name"] == p["restaurant"]), None)
@@ -469,9 +560,11 @@ with orders_tab:
                 with st.container(border=True):
                     top1, top2, top3 = st.columns([2, 1, 1])
                     top1.markdown(f"### {order['pool_name']}")
-                    top1.caption(f"{order['items'] or 'Order not added'} · {order['restaurant']} · {order['area']}")
+                    order_summary = order["items"] or (f"Solo order · {order['solo_restaurant']}" if order["solo_order_id"] else "Order not added")
+                    top1.caption(f"{order_summary} · {order['restaurant']} · {order['area']}")
                     top2.metric("Order status", status)
                     top3.metric("Join by", deadline_dt.strftime("%b %d · %I:%M %p"))
+                    st.caption(f"Your participation · {participation_label(order)}")
                     if order["arrival_time"]:
                         st.caption(f"Expected arrival · {datetime.fromisoformat(order['arrival_time']).strftime('%b %d, %I:%M %p')}")
                     if my_share:
@@ -480,27 +573,34 @@ with orders_tab:
                         m2.metric("Your delivery", f"₹{my_share['delivery_share']:.2f}")
                         m3.metric("Est. savings", f"₹{my_share['saving']:.2f}")
                         st.caption(f"Estimated total: ₹{my_share['total']:.2f} · Savings compare your delivery share with paying the entire delivery fee alone.")
+                    elif order["solo_order_id"]:
+                        solo_total = float(order["solo_food_subtotal"]) + float(order["solo_delivery_fee"])
+                        st.markdown("**Solo order cost breakdown · simulated**")
+                        st.write(f"Food · ₹{order['solo_food_subtotal']:.2f}  +  delivery · ₹{order['solo_delivery_fee']:.2f}  =  **₹{solo_total:.2f}**")
+                        for item in get_solo_order_items(order["solo_order_id"]):
+                            st.caption(f"{item['item_name']} × {item['quantity']} · ₹{item['unit_price'] * item['quantity']:.2f}")
                     with st.expander("See every member's cost share"):
                         for member, row in zip(members, split):
-                            payment = "Paid · demo" if member["paid"] else "Not paid"
-                            st.write(f"{row['name']} · food ₹{row['subtotal']:.2f} · delivery ₹{row['delivery_share']:.2f} · total ₹{row['total']:.2f} · est. savings ₹{row['saving']:.2f} · {payment}")
+                            st.write(f"{row['name']} · {participation_label(member)} · food ₹{row['subtotal']:.2f} · delivery ₹{row['delivery_share']:.2f} · total ₹{row['total']:.2f} · est. savings ₹{row['saving']:.2f}")
                     member_session = st.session_state.get("poolit_memberships", {}).get(order["pool_id"])
-                    if member_session and member_session["member_id"] == order["member_id"]:
+                    if member_session and member_session["member_id"] == order["member_id"] and order["participation_status"] == "Joined":
                         if order["paid"]:
                             st.success("Demo payment marked complete · no money was charged.")
-                        elif st.button("Complete demo checkout · simulated", key=f"checkout_{order['member_id']}", type="primary"):
+                        elif order["payment_status"] == "Payment Pending":
+                            st.caption(f"Complete demo payment by {datetime.fromisoformat(order['payment_due_at']).strftime('%I:%M:%S %p')} ({PAYMENT_WINDOW_MINUTES}-minute window).")
+                        if not order["paid"] and order["payment_status"] == "Payment Pending" and st.button("Complete demo checkout · simulated", key=f"checkout_{order['member_id']}", type="primary"):
                             try:
                                 mark_payment_complete(order["pool_id"], order["member_id"], member_session["access_key"])
                                 st.session_state["poolit_notice"] = "Demo checkout complete. No payment was processed."
                                 st.rerun()
-                            except PermissionError as error:
+                            except (PermissionError, ValueError) as error:
                                 st.error(str(error))
                         if st.button("Open this pool and its chat", key=f"open_pool_{order['member_id']}"):
                             st.session_state["poolit_open_member"] = (order["pool_id"], order["member_id"])
                             st.rerun()
                         if st.session_state.get("poolit_open_member") == (order["pool_id"], order["member_id"]):
                             render_pool_chat(order["pool_id"], member_session["member_id"], member_session["access_key"], f"my_orders_member_{member_session['member_id']}")
-                    else:
+                    elif order["participation_status"] == "Joined":
                         st.caption("Join this pool in the current session to enable demo checkout and open its chat here.")
 
 with chat_tab:
@@ -554,5 +654,7 @@ with how_tab:
     with st.container(border=True):
         st.subheader("Joining deadline and expected arrival")
         st.write("A pool's joining deadline is when new members stop joining. Its expected arrival is the time the food is expected to reach the locality. Recommendations and joining both check that the expected arrival is no later than your maximum acceptable time.")
+        st.subheader("Participant commitment and solo orders")
+        st.write(f"Demo payment is due within {PAYMENT_WINDOW_MINUTES} minutes. Unpaid reservations expire and release their menu quantities. After 10 minutes without an orderable group, the participant can wait five more minutes, switch an available single-restaurant selection to a solo order, or cancel. Paid cancellations and group-to-solo conversions show Refund Pending as a simulation only.")
         st.subheader("Location and chat")
         st.write("Localities use approximate neighborhood centers for matching; the optional street or landmark is saved with the order but is not geocoded. Each pool has its own private chat. Keep the access key you receive when joining; the app has no account recovery. Sample menus and restaurant details are for demonstration, and no live ordering, courier or payment service is connected.")

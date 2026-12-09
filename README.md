@@ -41,6 +41,12 @@ Members select a locality and may add a street or landmark. Coordinates stay int
 
 Demo checkout only updates a payment status; it never charges money or requests credentials.
 
+## Participant commitment and solo ordering
+
+New participants are recorded as **Joined · Payment Pending** with a three-minute demo payment window. If it expires, PoolIt releases their menu reservation and recalculates the active members' delivery shares. Set `POOLIT_PAYMENT_WINDOW_MINUTES` to a positive integer to change the window. A participant can cancel without a monetary penalty; leaving after demo payment is marked **Refund Pending** and does not issue a real refund.
+
+After ten elapsed minutes without an orderable group, the joining member's session offers Continue Waiting, Switch to Solo Order (when its saved restaurant and all items remain available from one restaurant), or Cancel Participation. Continue Waiting offers the choice again after five minutes. Timestamps and statuses are stored in SQLite, so reruns do not reset the timers. Solo orders are simulated and show separate food and delivery estimates; no restaurant order is sent.
+
 ## Private pool chat
 
 Every pool has its own persistent `chat_messages` room. Members receive a random access key when they create or join a pool. The app stores only a SHA-256 hash of that key; every chat read, send, order update, payment demo action, status change and leave action checks the pool ID, member ID and key. Chat history is retained in SQLite, and the UI polls every five seconds.

@@ -11,7 +11,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 DB_PATH = Path(__file__).resolve().parent.parent / "poolit.db"
-PAYMENT_WINDOW_MINUTES = max(1, int(os.environ.get("POOLIT_PAYMENT_WINDOW_MINUTES", "3")))
+try:
+    PAYMENT_WINDOW_MINUTES = max(1, int(os.environ.get("POOLIT_PAYMENT_WINDOW_MINUTES", "3")))
+except ValueError:
+    PAYMENT_WINDOW_MINUTES = 3
 SOLO_WAIT_MINUTES = 10
 SOLO_RETRY_MINUTES = 5
 
@@ -105,7 +108,8 @@ def init_db():
             area TEXT NOT NULL,
             rating REAL NOT NULL,
             eta_minutes INTEGER NOT NULL,
-            artwork TEXT NOT NULL
+            artwork TEXT NOT NULL,
+            available INTEGER NOT NULL DEFAULT 1
         );
         CREATE TABLE IF NOT EXISTS menu_items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -160,6 +164,7 @@ def init_db():
         """)
         _migrate_columns(db, "members", {"access_key_hash": "TEXT", "paid": "INTEGER NOT NULL DEFAULT 0", "max_arrival_time": "TEXT", "address": "TEXT NOT NULL DEFAULT ''", "participation_status": "TEXT NOT NULL DEFAULT 'Joined'", "payment_status": "TEXT NOT NULL DEFAULT 'Payment Pending'", "joined_at": "TEXT", "payment_due_at": "TEXT", "solo_offer_after": "TEXT"})
         _migrate_columns(db, "pools", {"address": "TEXT NOT NULL DEFAULT ''", "arrival_time": "TEXT", "status": "TEXT NOT NULL DEFAULT 'open'", "deadline_notified": "INTEGER NOT NULL DEFAULT 0"})
+        _migrate_columns(db, "restaurants", {"available": "INTEGER NOT NULL DEFAULT 1"})
         _seed_catalog(db)
         if db.execute("SELECT COUNT(*) FROM pools").fetchone()[0] == 0:
             now = datetime.now()
@@ -171,14 +176,16 @@ def init_db():
             for name, creator, restaurant, model, lat, lon, area, deadline, fee, minimum in samples:
                 cur = db.execute("INSERT INTO pools(name,creator,restaurant,model,latitude,longitude,area,deadline,delivery_fee,min_subtotal,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     (name, creator, restaurant, model, lat, lon, area, deadline, fee, minimum, now.isoformat(timespec="minutes")))
-                db.execute("INSERT INTO members(pool_id,name,subtotal,items) VALUES(?,?,?,?)", (cur.lastrowid, creator, 265, "Demo meal"))
+                joined_at, payment_due_at, solo_offer_after = _participation_times(now)
+                db.execute("INSERT INTO members(pool_id,name,subtotal,items,paid,participation_status,payment_status,joined_at,payment_due_at,solo_offer_after) VALUES(?,?,?, ?,1,'Joined','Paid',?,?,?)",
+                           (cur.lastrowid, creator, 265, "Demo meal", joined_at, payment_due_at, solo_offer_after))
         migration_now = datetime.now()
-        for member in db.execute("SELECT id,paid,joined_at,payment_due_at,solo_offer_after FROM members").fetchall():
+        for member in db.execute("SELECT id,paid,joined_at,payment_due_at,solo_offer_after FROM members WHERE joined_at IS NULL OR payment_due_at IS NULL OR solo_offer_after IS NULL").fetchall():
             joined_at = member["joined_at"] or migration_now.isoformat(timespec="seconds")
             due_at = member["payment_due_at"] or (migration_now + timedelta(minutes=PAYMENT_WINDOW_MINUTES)).isoformat(timespec="seconds")
             solo_at = member["solo_offer_after"] or (datetime.fromisoformat(joined_at) + timedelta(minutes=SOLO_WAIT_MINUTES)).isoformat(timespec="seconds")
             payment_status = "Paid" if member["paid"] else "Payment Pending"
-            db.execute("UPDATE members SET joined_at=?,payment_due_at=?,solo_offer_after=?,payment_status=? WHERE id=?",
+            db.execute("UPDATE members SET joined_at=?,payment_due_at=?,solo_offer_after=?,payment_status=CASE WHEN joined_at IS NULL THEN ? ELSE payment_status END WHERE id=?",
                        (joined_at, due_at, solo_at, payment_status, member["id"]))
         # Give legacy pools a transparent demo ETA so recommendations can enforce it.
         for row in db.execute("SELECT id,deadline FROM pools WHERE arrival_time IS NULL").fetchall():
@@ -455,37 +462,44 @@ def process_expired_participants():
 
 def get_solo_order_offer(pool_id: int, member_id: int, access_key: str):
     """Return the member's persisted wait choice and whether solo conversion is feasible."""
+    process_expired_participants()
     with connect() as db:
-        member = _require_member(db, pool_id, member_id, access_key)
-        pool = db.execute("SELECT * FROM pools WHERE id=?", (pool_id,)).fetchone()
-        if not pool or member["participation_status"] != "Joined":
-            return {"due": False, "eligible": False, "reason": "This participation is no longer active."}
-        if pool["status"] in {"confirmed", "preparing", "ready", "delivered"}:
-            return {"due": False, "eligible": False, "reason": "The group order is already confirmed."}
-        active = db.execute("SELECT COUNT(*) AS count,COALESCE(SUM(subtotal),0) AS subtotal,SUM(CASE WHEN payment_status='Payment Pending' THEN 1 ELSE 0 END) AS pending FROM members WHERE pool_id=? AND participation_status='Joined'", (pool_id,)).fetchone()
-        if active["count"] and not active["pending"] and active["subtotal"] >= pool["min_subtotal"]:
-            return {"due": False, "eligible": False, "reason": "The group has enough paid orders to proceed."}
-        due = member["solo_offer_after"]
-        if not due or datetime.fromisoformat(due) > datetime.now():
-            return {"due": False, "eligible": False, "reason": "Your wait period is still active."}
-        lines = db.execute("""SELECT mmi.menu_item_id,mmi.quantity,mmi.unit_price,mi.name,mi.available,mi.restaurant_id,r.name AS restaurant_name
-                              FROM member_menu_items mmi JOIN menu_items mi ON mi.id=mmi.menu_item_id
-                              LEFT JOIN restaurants r ON r.id=mi.restaurant_id WHERE mmi.member_id=? ORDER BY mmi.id""", (member_id,)).fetchall()
-        if not lines:
-            return {"due": True, "eligible": False, "reason": "Your saved food selection is empty."}
-        restaurant_ids = {line["restaurant_id"] for line in lines}
-        if len(restaurant_ids) != 1 or any(not line["available"] or not line["restaurant_name"] for line in lines):
-            return {"due": True, "eligible": False, "reason": "Your selected restaurant or a food item is no longer available for a solo order."}
-        restaurant_id = lines[0]["restaurant_id"]
-        return {"due": True, "eligible": True, "restaurant_id": restaurant_id,
-                "restaurant": lines[0]["restaurant_name"], "items": lines,
-                "food_subtotal": float(member["subtotal"]), "delivery_fee": float(pool["delivery_fee"]),
-                "solo_offer_after": due}
+        return _solo_order_offer_db(db, pool_id, member_id, access_key)
+
+
+def _solo_order_offer_db(db, pool_id: int, member_id: int, access_key: str):
+    member = _require_member(db, pool_id, member_id, access_key)
+    pool = db.execute("SELECT * FROM pools WHERE id=?", (pool_id,)).fetchone()
+    if not pool or member["participation_status"] != "Joined":
+        return {"due": False, "eligible": False, "reason": "This participation is no longer active."}
+    if pool["status"] in {"confirmed", "preparing", "ready", "delivered"}:
+        return {"due": False, "eligible": False, "reason": "The group order is already confirmed."}
+    active = db.execute("SELECT COUNT(*) AS count,COALESCE(SUM(subtotal),0) AS subtotal,SUM(CASE WHEN payment_status='Payment Pending' THEN 1 ELSE 0 END) AS pending FROM members WHERE pool_id=? AND participation_status='Joined'", (pool_id,)).fetchone()
+    if active["count"] and not active["pending"] and active["subtotal"] >= pool["min_subtotal"]:
+        return {"due": False, "eligible": False, "reason": "The group has enough paid orders to proceed."}
+    due = member["solo_offer_after"]
+    if not due or datetime.fromisoformat(due) > datetime.now():
+        return {"due": False, "eligible": False, "reason": "Your wait period is still active."}
+    lines = db.execute("""SELECT mmi.menu_item_id,mmi.quantity,mmi.unit_price,mi.name,mi.available,mi.restaurant_id,r.name AS restaurant_name,r.available AS restaurant_available
+                          FROM member_menu_items mmi JOIN menu_items mi ON mi.id=mmi.menu_item_id
+                          LEFT JOIN restaurants r ON r.id=mi.restaurant_id WHERE mmi.member_id=? ORDER BY mmi.id""", (member_id,)).fetchall()
+    if not lines:
+        return {"due": True, "eligible": False, "reason": "Your saved food selection is empty."}
+    restaurant_ids = {line["restaurant_id"] for line in lines}
+    if len(restaurant_ids) != 1 or any(not line["available"] or not line["restaurant_name"] or not line["restaurant_available"] for line in lines):
+        return {"due": True, "eligible": False, "reason": "Your selected restaurant or a food item is no longer available for a solo order."}
+    return {"due": True, "eligible": True, "restaurant_id": lines[0]["restaurant_id"],
+            "restaurant": lines[0]["restaurant_name"], "items": lines,
+            "food_subtotal": float(member["subtotal"]), "delivery_fee": float(pool["delivery_fee"]),
+            "solo_offer_after": due}
 
 
 def continue_waiting(pool_id: int, member_id: int, access_key: str):
+    process_expired_participants()
     with connect() as db:
-        member = _require_member(db, pool_id, member_id, access_key)
+        offer = _solo_order_offer_db(db, pool_id, member_id, access_key)
+        if not offer["due"]:
+            raise ValueError("The wait choice is not available yet.")
         due = (datetime.now() + timedelta(minutes=SOLO_RETRY_MINUTES)).isoformat(timespec="seconds")
         db.execute("UPDATE members SET solo_offer_after=? WHERE id=? AND pool_id=? AND participation_status='Joined'", (due, member_id, pool_id))
         return due
@@ -493,37 +507,27 @@ def continue_waiting(pool_id: int, member_id: int, access_key: str):
 
 def convert_to_solo_order(pool_id: int, member_id: int, access_key: str):
     """Atomically snapshot an available single-restaurant cart into one solo order."""
-    existing = get_solo_order_for_member(member_id)
-    if existing:
-        return existing["id"]
-    offer = get_solo_order_offer(pool_id, member_id, access_key)
-    if not offer["due"] or not offer["eligible"]:
-        raise ValueError(offer["reason"])
-    try:
-        with connect() as db:
-            # Revalidate after acquiring the write lock, then make conversion and
-            # reservation release one transaction. UNIQUE(member_id) is a final
-            # guard against repeated clicks from concurrent Streamlit sessions.
-            db.execute("UPDATE members SET solo_offer_after=solo_offer_after WHERE id=?", (member_id,))
-            offer = get_solo_order_offer(pool_id, member_id, access_key)
-            if not offer["due"] or not offer["eligible"]:
-                raise ValueError(offer["reason"])
-            member = _require_member(db, pool_id, member_id, access_key)
-            created_at = datetime.now().isoformat(timespec="seconds")
-            order = db.execute("INSERT INTO solo_orders(member_id,pool_id,restaurant_id,restaurant_name,created_at,food_subtotal,delivery_fee) VALUES(?,?,?,?,?,?,?)",
-                               (member_id, pool_id, offer["restaurant_id"], offer["restaurant"], created_at, offer["food_subtotal"], offer["delivery_fee"]))
-            solo_order_id = order.lastrowid
-            db.executemany("INSERT INTO solo_order_items(solo_order_id,menu_item_id,item_name,quantity,unit_price) VALUES(?,?,?,?,?)",
-                           [(solo_order_id, line["menu_item_id"], line["name"], line["quantity"], line["unit_price"]) for line in offer["items"]])
-            db.execute("UPDATE members SET participation_status='Solo Order',subtotal=0,items='' WHERE id=? AND pool_id=?", (member_id, pool_id))
-            db.execute("DELETE FROM member_menu_items WHERE member_id=?", (member_id,))
-            _system_message(db, pool_id, f"{member['name']} switched to a solo order from {offer['restaurant']}. Their group reservation was released and delivery shares were recalculated.", f"solo:{member_id}")
-            return solo_order_id
-    except sqlite3.IntegrityError:
-        existing = get_solo_order_for_member(member_id)
+    process_expired_participants()
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        member = _require_member(db, pool_id, member_id, access_key)
+        existing = db.execute("SELECT id FROM solo_orders WHERE member_id=?", (member_id,)).fetchone()
         if existing:
             return existing["id"]
-        raise
+        offer = _solo_order_offer_db(db, pool_id, member_id, access_key)
+        if not offer["due"] or not offer["eligible"]:
+            raise ValueError(offer["reason"])
+        created_at = datetime.now().isoformat(timespec="seconds")
+        order = db.execute("INSERT INTO solo_orders(member_id,pool_id,restaurant_id,restaurant_name,created_at,food_subtotal,delivery_fee) VALUES(?,?,?,?,?,?,?)",
+                           (member_id, pool_id, offer["restaurant_id"], offer["restaurant"], created_at, offer["food_subtotal"], offer["delivery_fee"]))
+        solo_order_id = order.lastrowid
+        db.executemany("INSERT INTO solo_order_items(solo_order_id,menu_item_id,item_name,quantity,unit_price) VALUES(?,?,?,?,?)",
+                       [(solo_order_id, line["menu_item_id"], line["name"], line["quantity"], line["unit_price"]) for line in offer["items"]])
+        group_payment_status = "Refund Pending" if member["payment_status"] == "Paid" else "Cancelled"
+        db.execute("UPDATE members SET participation_status='Solo Order',payment_status=?,paid=0,subtotal=0,items='' WHERE id=? AND pool_id=?", (group_payment_status, member_id, pool_id))
+        db.execute("DELETE FROM member_menu_items WHERE member_id=?", (member_id,))
+        _system_message(db, pool_id, f"{member['name']} switched to a solo order from {offer['restaurant']}. Their group reservation was released and delivery shares were recalculated. Group demo payment status: {group_payment_status}; no real refund or payment was processed.", f"solo:{member_id}")
+        return solo_order_id
 
 
 def get_solo_order_for_member(member_id: int):
@@ -586,6 +590,8 @@ def send_chat_message(pool_id: int, member_id: int, access_key: str, content: st
 def remove_order(pool_id: int, member_id: int, access_key: str):
     with connect() as db:
         member = _require_member(db, pool_id, member_id, access_key)
+        if member["payment_status"] != "Payment Pending":
+            raise ValueError("Food selections cannot be removed after demo payment is completed.")
         if member["items"] or member["subtotal"]:
             db.execute("DELETE FROM member_menu_items WHERE member_id=?", (member_id,))
             db.execute("UPDATE members SET items='', subtotal=0 WHERE id=? AND pool_id=?", (member_id, pool_id))
@@ -598,6 +604,8 @@ def update_order_selection(pool_id: int, member_id: int, access_key: str, items:
         raise ValueError("Enter food selections up to 300 characters and a subtotal above zero.")
     with connect() as db:
         member = _require_member(db, pool_id, member_id, access_key)
+        if member["payment_status"] != "Payment Pending":
+            raise ValueError("Food selections cannot be changed after demo payment is completed.")
         action = "updated" if member["items"] or member["subtotal"] else "added"
         db.execute("UPDATE members SET items=?, subtotal=? WHERE id=? AND pool_id=?", (items, float(subtotal), member_id, pool_id))
         _system_message(db, pool_id, f"{member['name']} {action} their food selection: {items} (₹{float(subtotal):.2f}).",
@@ -628,10 +636,10 @@ def change_pool_status(pool_id: int, member_id: int, access_key: str, status: st
         pool = db.execute("SELECT status FROM pools WHERE id=?", (pool_id,)).fetchone()
         if not pool or pool["status"] == "closed":
             raise ValueError("A closed pool cannot change order status.")
-        if status == "confirmed":
-            pending = db.execute("SELECT COUNT(*) FROM members WHERE pool_id=? AND participation_status='Joined' AND payment_status!='Paid'", (pool_id,)).fetchone()[0]
-            if pending:
-                raise ValueError("The combined order cannot be confirmed until every active participant completes demo payment.")
+        if status in {"confirmed", "preparing", "ready", "delivered"}:
+            required, pending = db.execute("SELECT COUNT(*),SUM(CASE WHEN payment_status!='Paid' THEN 1 ELSE 0 END) FROM members WHERE pool_id=? AND participation_status='Joined'", (pool_id,)).fetchone()
+            if not required or pending:
+                raise ValueError("The combined order needs at least one active participant, and everyone must complete demo payment before order status can advance.")
         if pool["status"] == status:
             return
         db.execute("UPDATE pools SET status=? WHERE id=?", (status, pool_id))
