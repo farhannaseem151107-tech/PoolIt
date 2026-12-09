@@ -493,24 +493,47 @@ def continue_waiting(pool_id: int, member_id: int, access_key: str):
 
 def convert_to_solo_order(pool_id: int, member_id: int, access_key: str):
     """Atomically snapshot an available single-restaurant cart into one solo order."""
-    with connect() as db:
-        existing = db.execute("SELECT id FROM solo_orders WHERE member_id=?", (member_id,)).fetchone()
+    existing = get_solo_order_for_member(member_id)
+    if existing:
+        return existing["id"]
+    offer = get_solo_order_offer(pool_id, member_id, access_key)
+    if not offer["due"] or not offer["eligible"]:
+        raise ValueError(offer["reason"])
+    try:
+        with connect() as db:
+            # Revalidate after acquiring the write lock, then make conversion and
+            # reservation release one transaction. UNIQUE(member_id) is a final
+            # guard against repeated clicks from concurrent Streamlit sessions.
+            db.execute("UPDATE members SET solo_offer_after=solo_offer_after WHERE id=?", (member_id,))
+            offer = get_solo_order_offer(pool_id, member_id, access_key)
+            if not offer["due"] or not offer["eligible"]:
+                raise ValueError(offer["reason"])
+            member = _require_member(db, pool_id, member_id, access_key)
+            created_at = datetime.now().isoformat(timespec="seconds")
+            order = db.execute("INSERT INTO solo_orders(member_id,pool_id,restaurant_id,restaurant_name,created_at,food_subtotal,delivery_fee) VALUES(?,?,?,?,?,?,?)",
+                               (member_id, pool_id, offer["restaurant_id"], offer["restaurant"], created_at, offer["food_subtotal"], offer["delivery_fee"]))
+            solo_order_id = order.lastrowid
+            db.executemany("INSERT INTO solo_order_items(solo_order_id,menu_item_id,item_name,quantity,unit_price) VALUES(?,?,?,?,?)",
+                           [(solo_order_id, line["menu_item_id"], line["name"], line["quantity"], line["unit_price"]) for line in offer["items"]])
+            db.execute("UPDATE members SET participation_status='Solo Order',subtotal=0,items='' WHERE id=? AND pool_id=?", (member_id, pool_id))
+            db.execute("DELETE FROM member_menu_items WHERE member_id=?", (member_id,))
+            _system_message(db, pool_id, f"{member['name']} switched to a solo order from {offer['restaurant']}. Their group reservation was released and delivery shares were recalculated.", f"solo:{member_id}")
+            return solo_order_id
+    except sqlite3.IntegrityError:
+        existing = get_solo_order_for_member(member_id)
         if existing:
             return existing["id"]
-        offer = get_solo_order_offer(pool_id, member_id, access_key)
-        if not offer["due"] or not offer["eligible"]:
-            raise ValueError(offer["reason"])
-        member = _require_member(db, pool_id, member_id, access_key)
-        created_at = datetime.now().isoformat(timespec="seconds")
-        order = db.execute("INSERT INTO solo_orders(member_id,pool_id,restaurant_id,restaurant_name,created_at,food_subtotal,delivery_fee) VALUES(?,?,?,?,?,?,?)",
-                           (member_id, pool_id, offer["restaurant_id"], offer["restaurant"], created_at, offer["food_subtotal"], offer["delivery_fee"]))
-        solo_order_id = order.lastrowid
-        db.executemany("INSERT INTO solo_order_items(solo_order_id,menu_item_id,item_name,quantity,unit_price) VALUES(?,?,?,?,?)",
-                       [(solo_order_id, line["menu_item_id"], line["name"], line["quantity"], line["unit_price"]) for line in offer["items"]])
-        db.execute("UPDATE members SET participation_status='Solo Order',subtotal=0,items='' WHERE id=? AND pool_id=?", (member_id, pool_id))
-        db.execute("DELETE FROM member_menu_items WHERE member_id=?", (member_id,))
-        _system_message(db, pool_id, f"{member['name']} switched to a solo order from {offer['restaurant']}. Their group reservation was released and delivery shares were recalculated.", f"solo:{member_id}")
-        return solo_order_id
+        raise
+
+
+def get_solo_order_for_member(member_id: int):
+    with connect() as db:
+        return db.execute("SELECT * FROM solo_orders WHERE member_id=?", (member_id,)).fetchone()
+
+
+def get_solo_order_items(solo_order_id: int):
+    with connect() as db:
+        return db.execute("SELECT item_name,quantity,unit_price FROM solo_order_items WHERE solo_order_id=? ORDER BY id", (solo_order_id,)).fetchall()
 
 
 def authenticate_chat_member(pool_id: int, name: str, access_key: str):
